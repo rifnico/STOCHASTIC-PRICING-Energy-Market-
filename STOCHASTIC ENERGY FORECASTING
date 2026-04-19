@@ -1,0 +1,851 @@
+""" STOCHASTIC  PRICING — Energy Market (da_price)
+
+Models implemented (in order of realism for electricity markets):
+  1. Geometric Brownian Motion        (GBM)   — standard finance baseline
+  2. Ornstein-Uhlenbeck               (OU)    — mean-reverting diffusion
+  3. Merton Jump-Diffusion on OU      (JD-OU) — OU + Poisson price spikes
+
+Relationship with the ML model
+  The ML model gives a deterministic point forecast for the next few hours.
+  The stochastic model gives a probability distribution for the price
+  over weeks/months — essential for hedging, contract pricing, VaR.
+  The two can be combined: use the ML forecast as the initial drift μ
+  and let the stochastic process add uncertainty on top.
+=============================================================================
+"""
+# ============================================================
+# STOCHASTIC ELECTRICITY PRICE MODEL
+# ============================================================
+#
+# This script builds a simple stochastic model for hourly
+# electricity prices using:
+#
+#   1) An Ornstein-Uhlenbeck (OU) mean-reverting process
+#   2) A Jump-Diffusion extension of that OU process (JD-OU)
+#
+# The code does five main things:
+#
+#   A. Loads hourly market prices
+#   B. Builds diagnostic return-like transformations
+#   C. Calibrates an OU process from historical prices
+#   D. Extends the OU model with jumps
+#   E. Simulates the next-hour distribution of prices
+#
+# ------------------------------------------------------------
+# IMPORTANT MODELING NOTE
+# ------------------------------------------------------------
+# This is a very good prototype / baseline model, but it is
+# still a simplified model for electricity prices.
+#
+# Electricity prices often show:
+#   - strong hourly seasonality
+#   - weekday/weekend effects
+#   - weather effects
+#   - scarcity spikes
+#   - negative prices
+#
+# So in a production setting, one would often:
+#   1) remove deterministic seasonality first
+#   2) model the residual stochastic component
+#   3) allow richer jump / regime behavior
+#
+# Still, as a first stochastic model, this structure is
+# mathematically coherent and useful. :contentReference[oaicite:1]{index=1}
+# ============================================================
+
+
+import warnings
+from dataclasses import dataclass
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy.stats import norm, probplot
+
+
+# Silence warnings to keep output clean.
+# In production, you may prefer to inspect warnings instead.
+warnings.filterwarnings("ignore")
+
+
+# ============================================================
+# 1. GLOBAL SETTINGS / CONFIGURATION
+# ============================================================
+
+# Reproducibility:
+# By fixing the random seed, your Monte Carlo simulation
+# produces the same random numbers each time you run it.
+SEED = 42
+RNG = np.random.default_rng(SEED)
+
+# Number of Monte Carlo paths to simulate.
+# More paths = smoother estimates, but more computation.
+N_PATHS = 10_000
+
+# Forecast horizon:
+# We want to simulate the price one hour ahead.
+HORIZON_HOURS = 1
+
+# Time step in hour
+DT_HOURS = 1.0
+
+# Diagnostic transform:
+# This is only for EDA / diagnostics, not for the actual model.
+# We use "asinh" because electricity prices can be <= 0,
+# which makes log-returns problematic.
+DIAGNOSTIC_TRANSFORM = "asinh"
+
+
+# Simple Matplotlib styling
+plt.rcParams.update(
+    {
+        "figure.dpi": 120,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+    }
+)
+
+# ============================================================
+# 2. PARAMETER CONTAINERS
+# ============================================================
+#
+# We use dataclasses so the estimated parameters are stored in
+# named containers, which is cleaner than returning raw tuples.
+# ============================================================
+
+@dataclass
+class OUParams:
+    """
+    Parameters of the Ornstein-Uhlenbeck process.
+
+    kappa : mean reversion speed
+    theta : long-run mean level
+    sigma : diffusion volatility
+    """
+    kappa: float
+    theta: float
+    sigma: float
+
+
+@dataclass
+class JDOUParams:
+    """
+    Parameters of the Jump-Diffusion OU model.
+
+    ou    : base OU parameters
+    lam   : jump intensity (lambda, jumps per day)
+    mu_j  : mean jump size
+    sig_j : jump size volatility
+    """
+    ou: OUParams
+    lam: float
+    mu_j: float
+    sig_j: float
+
+
+# ============================================================
+# 3. DIAGNOSTIC RETURN TRANSFORMS
+# ============================================================
+#
+# Why do we need this section?
+#
+# In many financial models, analysts inspect log-returns:
+#
+#   r_t = log(S_t / S_{t-1})
+#
+# But electricity prices can be zero or negative.
+# Then log(S_t / S_{t-1}) is undefined or unstable.
+#
+# So here we use the residual of the ou process since we are fitting the absolutbs values to a gaussian behavior.
+
+def ou_residuals(prices: pd.Series, ou: OUParams, dt_hours: float) -> pd.Series:
+    """
+    Standardised residuals of the fitted OU process.
+
+    The OU model predicts:
+        E[S_{t+1} | S_t] = θ + (S_t - θ) · e^{-κ·dt}
+
+    Residual:
+        ε_t = S_{t+1} - E[S_{t+1} | S_t]
+
+    Standardised:
+        z_t = ε_t / σ_step
+
+    where σ_step = σ · √((1 - e^{-2κdt}) / 2κ)
+
+    If the model is well-specified, z_t ~ N(0,1).
+    Departures in the Q-Q plot directly motivate the jump component.
+    """
+    s     = prices.to_numpy()
+    phi   = np.exp(-ou.kappa * dt_hours)
+    mean_next = ou.theta + (s[:-1] - ou.theta) * phi
+    resid = s[1:] - mean_next
+
+    sigma_step = ou.sigma * np.sqrt(
+        (1 - np.exp(-2 * ou.kappa * dt_hours)) / (2 * ou.kappa)
+    )
+    z = resid / sigma_step
+
+    return pd.Series(z, index=prices.index[1:], name="ou_std_residual")
+
+
+
+
+# ============================================================
+# 4. CALIBRATION OF THE ORNSTEIN-UHLENBECK MODEL
+# ============================================================
+#
+# Continuous-time OU process:
+#
+#   dS_t = kappa * (theta - S_t) dt + sigma dW_t
+#
+# Exact discrete-time transition over interval Δt:
+#
+#   S_{t+Δt} = theta + (S_t - theta) exp(-kappa Δt)
+#              + sigma * sqrt((1 - exp(-2 kappa Δt)) / (2 kappa)) * Z
+#
+# where Z ~ N(0,1)
+#
+# This can be written as an AR(1):
+#
+#   S_{t+1} = a + b S_t + eps_t
+#
+# where
+#   b = exp(-kappa Δt)
+#   a = theta(1 - b)
+#
+# So if we regress y on x:
+#   y = a + b x + residual
+#
+# then:
+#   kappa = -log(b) / Δt
+#   theta = a / (1 - b)
+#
+# The residual standard deviation corresponds to the discrete-time
+# conditional volatility, from which we recover sigma.
+# ============================================================
+
+def calibrate_ou_exact(prices: pd.Series, dt_hours: float) -> OUParams:
+    """
+    Estimate OU parameters using exact AR(1) mapping.
+
+    Parameters
+    ----------
+    prices : pd.Series
+        Historical price levels
+    Returns
+    -------
+    OUParams
+        Estimated OU parameters
+    """
+    # Convert to NumPy array for speed / simplicity
+    s = prices.to_numpy()
+
+    # x = current price, y = next price
+    x = s[:-1]
+    y = s[1:]
+
+    # Build regression matrix for:
+    #   y = a + b*x + error
+    #
+    # X has two columns:
+    #   column 1 = ones (intercept)
+    #   column 2 = x
+    X = np.column_stack([np.ones(len(x)), x])
+
+    # Ordinary least squares solution
+    beta, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
+    a, b = beta
+
+    # --------------------------------------------------------
+    # Recover OU parameters from AR(1) mapping
+    # --------------------------------------------------------
+    #
+    # Theoretically:
+    #   b = exp(-kappa * dt)
+    #
+    # Therefore:
+    #   kappa = -log(b) / dt
+    #
+    # We clip b to avoid:
+    #   - log of non-positive numbers
+    #   - values too close to 1 causing numerical issues
+    #
+    # IMPORTANT:
+    # If clipping is needed often, that may indicate the raw OU
+    # model is not fitting the data structure very well.
+    # --------------------------------------------------------
+    phi = float(np.clip(b, 1e-6, 0.999999))
+    kappa = -np.log(phi) / dt_hours
+
+    # From a = theta(1 - phi)  =>  theta = a / (1 - phi)
+    theta = a / (1.0 - phi)
+
+    # Regression residuals
+    resid = y - (a + b * x)
+
+    # Discrete-time residual std
+    sigma_eps = float(np.std(resid, ddof=1))
+
+    # --------------------------------------------------------
+    # Recover continuous-time sigma from discrete-time residual std
+    #
+    # For the OU exact solution:
+    #
+    #   Var[ S_{t+Δt} | S_t ] = sigma^2 * (1 - exp(-2 kappa Δt)) / (2 kappa)
+    #
+    # Thus:
+    #
+    #   sigma_eps^2 = sigma^2 * (1 - exp(-2 kappa Δt)) / (2 kappa)
+    #
+    # Solve for sigma:
+    #
+    #   sigma = sigma_eps * sqrt( 2 kappa / (1 - exp(-2 kappa Δt)) )
+    # --------------------------------------------------------
+    sigma = sigma_eps * np.sqrt((2.0 * kappa) / (1.0 - np.exp(-2.0 * kappa * dt_hours)))
+
+    if b >= 1.0:
+        print(f"⚠  AR(1) coefficient b={b:.4f} ≥ 1 → prices may be non-stationary")
+
+    return OUParams(kappa=kappa, theta=theta, sigma=sigma)
+
+
+# ============================================================
+# 5. CALIBRATION OF THE JUMP-DIFFUSION EXTENSION
+# ============================================================
+#
+# The idea:
+#   First fit a base OU process.
+#   Then compute residuals around the expected OU next value.
+#   If some residuals are "too large", classify them as jumps.
+#
+# This is NOT a full maximum-likelihood jump estimation.
+# It is a practical heuristic:
+#
+#   jump if |residual| > threshold
+#
+# Here threshold = 2.5 * sigma_step
+#
+# where sigma_step is the one-step conditional standard deviation
+# implied by the OU model.
+# ============================================================
+
+def calibrate_jdou(prices: pd.Series, ou: OUParams, dt_hours: float) -> JDOUParams:
+    """
+    Calibrate a simple Jump-Diffusion OU model using threshold-based
+    jump detection.
+
+    Parameters
+    ----------
+    prices : pd.Series
+        Historical price levels
+    ou : OUParams
+        Already-calibrated OU parameters
+    dt_hours : float
+
+    Returns
+    -------
+    JDOUParams
+        Estimated jump-diffusion parameters
+    """
+    s = prices.to_numpy()
+    x = s[:-1]
+    y = s[1:]
+
+    # Exact OU persistence coefficient:
+    #   phi = exp(-kappa * dt)
+    phi = np.exp(-ou.kappa * dt_hours)
+
+    # OU conditional mean:
+    #
+    #   E[S_{t+Δt} | S_t=x] = theta + (x - theta) * phi
+    mean_next = ou.theta + (x - ou.theta) * phi
+
+    # Residual around OU expected value
+    resid = y - mean_next
+
+    # One-step OU standard deviation:
+    #
+    #   std = sigma * sqrt((1 - exp(-2 kappa dt)) / (2 kappa))
+    sigma_step = ou.sigma * np.sqrt((1.0 - np.exp(-2.0 * ou.kappa * dt_hours)) / (2.0 * ou.kappa))
+
+    # --------------------------------------------------------
+    # Heuristic jump detection
+    # --------------------------------------------------------
+    # Mark a point as a jump if the residual is large relative
+    # to the diffusion-based standard deviation.
+   
+
+    threshold = 2.5 * sigma_step
+    jump_mask = np.abs(resid) > threshold
+
+    # Number of detected jump observations
+    n_jumps = int(jump_mask.sum())
+
+    # Jump intensity lambda:
+    #
+    #   lambda ≈ (# jumps) / total time
+    #
+    # λ = jumps / (n_transitions × dt_hours) → jumps per hour
+    lam = n_jumps / max(len(resid) * dt_hours, 1e-8)
+
+    expected_pct = 1.24   # % expected beyond ±2.5σ under N(0,1)
+    actual_pct   = 100 * n_jumps / len(resid)
+    print(f"  Jump detection: {n_jumps}/{len(resid)} obs ({actual_pct:.2f}%) "
+          f"exceed ±2.5σ threshold  [expected under N(0,1): {expected_pct:.2f}%]")
+    if actual_pct > expected_pct:
+        print(f"  → Fat tails confirmed: JD-OU extension is justified.")
+    else:
+        print(f"  → Residuals close to Gaussian: jump component may add little.")
+
+    if n_jumps >= 5:
+        # If enough jumps are detected, estimate jump size distribution
+        jumps = resid[jump_mask]
+
+        # Mean jump size
+        mu_j = float(jumps.mean())
+
+        # Jump size std
+        sig_j = float(max(jumps.std(ddof=1), 1e-6))
+    else:
+        # If too few jumps are found, prevent instability by using
+        # fallback values
+        mu_j = 0.0
+        sig_j = max(sigma_step, 1.0)
+        lam = max(lam, 1e-4)
+
+# Expected under N(0,1): ~1.24% beyond ±2.5σ
+# More than that → fat tails confirmed → JD-OU is justified
+
+    return JDOUParams(ou=ou, lam=lam, mu_j=mu_j, sig_j=sig_j)
+
+
+# ============================================================
+# 6. SIMULATION: ONE-HOUR-AHEAD OU
+# ============================================================
+#
+# Exact OU transition:
+#
+#   S_{t+Δt} = mean_next + std_next * Z
+#
+# where:
+#
+#   mean_next = theta + (S_t - theta) exp(-kappa Δt)
+#
+#   std_next  = sigma * sqrt((1 - exp(-2 kappa Δt)) / (2 kappa))
+#
+# and Z ~ N(0,1)
+# ============================================================
+
+def simulate_ou_next_hour(
+    params: OUParams,
+    s0: float,
+    n_paths: int,
+    dt_hours: float
+) -> np.ndarray:
+    """
+    Simulate next-hour prices under the OU model.
+
+    Parameters
+    ----------
+    params : OUParams
+        OU model parameters
+    s0 : float
+        Current observed price
+    n_paths : int
+        Number of Monte Carlo simulations
+
+
+    Returns
+    -------
+    np.ndarray
+        Simulated next-hour prices
+    """
+    # Standard normal random draws
+    z = RNG.standard_normal(n_paths)
+
+    # OU exact persistence
+    phi = np.exp(-params.kappa * dt_hours)
+
+    # Conditional mean
+    mean_next = params.theta + (s0 - params.theta) * phi
+
+    # Conditional std
+    std_next = params.sigma * np.sqrt(
+        (1.0 - np.exp(-2.0 * params.kappa * dt_hours)) / (2.0 * params.kappa)
+    )
+
+    # Exact transition
+    s1 = mean_next + std_next * z
+
+    return s1
+
+
+# ============================================================
+# 7. SIMULATION: ONE-HOUR-AHEAD JUMP-DIFFUSION OU
+# ============================================================
+#
+# Model logic:
+#
+#   base diffusion part:
+#       OU next step
+#
+#   plus jump part:
+#       N ~ Poisson(lambda * dt)
+#
+#   if N jumps occur and each jump size is Normal(mu_j, sig_j^2),
+#   then the sum of N independent normal jumps is:
+#
+#       Normal(N * mu_j, N * sig_j^2)
+#
+# so we simulate jump_component directly from that distribution.
+# ============================================================
+
+def simulate_jdou_next_hour(
+    params: JDOUParams,
+    s0: float,
+    n_paths: int,
+    dt_hours: float
+) -> np.ndarray:
+    """
+    Simulate next-hour prices under a Jump-Diffusion OU model.
+
+    Parameters
+    ----------
+    params : JDOUParams
+        Jump-Diffusion OU parameters
+    s0 : float
+        Current observed price
+    n_paths : int
+        Number of Monte Carlo paths
+    Returns
+    -------
+    np.ndarray
+        Simulated next-hour prices
+    """
+    # Diffusion random shocks
+    z = RNG.standard_normal(n_paths)
+
+    # OU persistence
+    phi = np.exp(-params.ou.kappa * dt_hours)
+
+    # OU conditional mean
+    mean_next = params.ou.theta + (s0 - params.ou.theta) * phi
+
+    # OU conditional std
+    std_next = params.ou.sigma * np.sqrt(
+        (1.0 - np.exp(-2.0 * params.ou.kappa * dt_hours)) / (2.0 * params.ou.kappa)
+    )
+
+    # Base OU next-hour value
+    base = mean_next + std_next * z
+
+    # --------------------------------------------------------
+    # Simulate number of jumps in each path
+    #
+    # N ~ Poisson(lambda * dt)
+    #
+    # Since dt is one hour, lambda*dt is usually small.
+    # In many paths, N will be zero.
+    # --------------------------------------------------------
+    n_jumps = RNG.poisson(params.lam * dt_hours, size=n_paths)
+
+    # Initialize total jump contribution
+    jump_component = np.zeros(n_paths)
+
+    # Paths where at least one jump occurred
+    has_jump = n_jumps > 0
+
+    # --------------------------------------------------------
+    # Sum of N Gaussian jumps:
+    #
+    # If J_i ~ Normal(mu_j, sig_j^2), i.i.d., then
+    #
+    #   sum_{i=1}^N J_i ~ Normal(N*mu_j, N*sig_j^2)
+    #
+    # So:
+    #   mean = N * mu_j
+    #   std  = sqrt(N) * sig_j
+    # --------------------------------------------------------
+    jump_component[has_jump] = RNG.normal(
+        loc=n_jumps[has_jump] * params.mu_j,
+        scale=np.sqrt(n_jumps[has_jump]) * params.sig_j,
+    )
+
+    # Final next-hour price = base OU + jump contribution
+    s1 = base + jump_component
+
+    return s1
+
+
+# ============================================================
+# 8. SUMMARY STATISTICS
+# ============================================================
+
+def compute_next_hour_summary(samples: np.ndarray, model_name: str) -> dict:
+    """
+    Compute descriptive statistics of simulated next-hour prices.
+
+    Returns
+    -------
+    dict
+        Summary stats for easy conversion to DataFrame
+    """
+    return {
+        "Model": model_name,
+        "Mean": float(np.mean(samples)),
+        "Median": float(np.median(samples)),
+        "P05": float(np.percentile(samples, 5)),
+        "P25": float(np.percentile(samples, 25)),
+        "P75": float(np.percentile(samples, 75)),
+        "P95": float(np.percentile(samples, 95)),
+        "Std": float(np.std(samples, ddof=1)),
+    }
+
+
+# ============================================================
+# 9. DIAGNOSTIC PLOTS
+# ============================================================
+#
+# This function creates two figures:
+#
+#   Figure 1:
+#     - recent historical prices
+#     - transformed return histogram
+#     - QQ plot against normal distribution
+#
+#   Figure 2:
+#     - simulated next-hour distribution under OU
+#     - simulated next-hour distribution under JD-OU
+#
+# The histogram / QQ plot are diagnostic tools:
+# they help you assess whether transformed increments
+# look approximately normal or heavy-tailed.
+# ============================================================
+
+def plot_hourly_diagnostics(
+    prices:       pd.Series,
+    ou_params:    OUParams,
+    dt_hours:     float,
+    ou_samples:   np.ndarray,
+    jdou_samples: np.ndarray,
+    s0:           float,
+) -> None:
+    """
+    Two-figure diagnostic panel.
+
+    Figure 1 — Model fit diagnostics (3 panels):
+        1. Recent price history (last 14 days)
+        2. Standardised OU residuals vs N(0,1)
+        3. Q-Q plot of OU residuals
+
+    Figure 2 — Next-hour simulated distributions (3 panels):
+        1. Overlapping density histograms of OU and JD-OU
+        2. Box plot — spread and outliers side by side
+        3. Empirical CDF — tail differences between models
+    """
+
+    # ── Figure 1: model fit ───────────────────────────────────────────────────
+    z = ou_residuals(prices, ou_params, dt_hours)
+
+    fig1, axes = plt.subplots(1, 3, figsize=(15, 4))
+    fig1.suptitle("Figure 1 — OU Model Fit Diagnostics",
+                  fontsize=12, fontweight="bold")
+
+    prices.iloc[-24 * 14:].plot(ax=axes[0], color="#2C3E50", lw=1)
+    axes[0].set_title("Historical price — last 14 days")
+    axes[0].set_ylabel("EUR/MWh")
+
+    axes[1].hist(z, bins=60, density=True, color="#3498DB",
+                 edgecolor="white", alpha=0.8, label="OU residuals")
+    x_range = np.linspace(z.min(), z.max(), 300)
+    axes[1].plot(x_range, norm.pdf(x_range, 0, 1), "r--", lw=1.5, label="N(0,1)")
+    axes[1].set_title("Standardised OU residuals")
+    axes[1].set_xlabel("z-score")
+    axes[1].legend()
+
+    probplot(z, dist="norm", plot=axes[2])
+    axes[2].set_title("Q-Q plot of OU residuals\n(fat tails → justify JD-OU)")
+
+    plt.tight_layout()
+    plt.show()
+
+    # ── Figure 2: next-hour simulated distributions ───────────────────────────
+    # Clip x-axis to [P0.5, P99.5] so extreme jump outliers don't compress
+    # the main body of the distribution into an unreadable sliver.
+    all_samples = np.concatenate([ou_samples, jdou_samples])
+    x_lo = float(np.percentile(all_samples, 0.5))
+    x_hi = float(np.percentile(all_samples, 99.5))
+
+    fig2, axes = plt.subplots(1, 3, figsize=(15, 4))
+    fig2.suptitle("Figure 2 — Next-Hour Simulated Price Distributions",
+                  fontsize=12, fontweight="bold")
+
+    # Panel 1: overlapping density histograms
+    # The JD-OU distribution should have heavier tails than OU.
+    axes[0].hist(ou_samples,   bins=80, density=True, alpha=0.45,
+                 color="#2980B9", edgecolor="none", label="OU")
+    axes[0].hist(jdou_samples, bins=80, density=True, alpha=0.45,
+                 color="#27AE60", edgecolor="none", label="JD-OU")
+    axes[0].axvline(s0, color="#2C3E50", lw=2, ls="--",
+                    label=f"S₀ = {s0:.2f}")
+    axes[0].axvline(float(np.mean(ou_samples)),   color="#2980B9",
+                    lw=1.2, ls=":", label=f"OU μ = {np.mean(ou_samples):.2f}")
+    axes[0].axvline(float(np.mean(jdou_samples)), color="#27AE60",
+                    lw=1.2, ls=":", label=f"JD-OU μ = {np.mean(jdou_samples):.2f}")
+    axes[0].set_xlim(x_lo, x_hi)
+    axes[0].set_title("Next-hour price density")
+    axes[0].set_xlabel("EUR/MWh")
+    axes[0].set_ylabel("Density")
+    axes[0].legend(fontsize=7)
+
+    # Panel 2: box plot — median, IQR, and outlier dots
+    # JD-OU should show more and more extreme outlier dots (the jumps).
+    bp = axes[1].boxplot(
+        [ou_samples, jdou_samples],
+        labels      = ["OU", "JD-OU"],
+        patch_artist= True,
+        flierprops  = dict(marker=".", markersize=2, alpha=0.25),
+        medianprops = dict(color="white", lw=2),
+    )
+    bp["boxes"][0].set_facecolor("#2980B9"); bp["boxes"][0].set_alpha(0.7)
+    bp["boxes"][1].set_facecolor("#27AE60"); bp["boxes"][1].set_alpha(0.7)
+    axes[1].axhline(s0, color="#2C3E50", lw=1.5, ls="--",
+                    label=f"S₀ = {s0:.2f}")
+    axes[1].set_title("Spread & outliers")
+    axes[1].set_ylabel("EUR/MWh")
+    axes[1].legend(fontsize=8)
+
+    # Panel 3: empirical CDF
+    # The two CDFs should overlap in the centre but diverge in the tails.
+    # The gap between them in the tails is the visual signature of the jump
+    # component: JD-OU assigns more probability to extreme prices.
+    for samples, color, label in [
+        (ou_samples,   "#2980B9", "OU"),
+        (jdou_samples, "#27AE60", "JD-OU"),
+    ]:
+        sorted_s = np.sort(samples)
+        cdf      = np.arange(1, len(sorted_s) + 1) / len(sorted_s)
+        axes[2].plot(sorted_s, cdf, lw=1.5, color=color, label=label)
+
+    axes[2].axvline(s0, color="#2C3E50", lw=1.5, ls="--",
+                    label=f"S₀ = {s0:.2f}")
+    axes[2].set_xlim(x_lo, x_hi)
+    axes[2].set_title("Empirical CDF\n(tail divergence = jump effect)")
+    axes[2].set_xlabel("EUR/MWh")
+    axes[2].set_ylabel("Cumulative probability")
+    axes[2].legend(fontsize=8)
+
+    plt.tight_layout()
+    plt.show()
+
+
+# ============================================================
+# 10. MAIN EXECUTION PIPELINE
+# ============================================================
+#
+
+def main() -> None:
+    """
+    Main program entry point.
+    """
+    # Load historical hourly prices
+    df = pd.read_feather('dataset.ftr')
+
+    # Convert timestamps to timezone-aware UTC datetimes
+    df["delivery_start"] = pd.to_datetime(df["delivery_start"], utc=True)
+
+    # Ensure chronological order
+    df = df.sort_values("delivery_start").reset_index(drop=True)
+
+    # Remove missing prices
+    df = df.dropna(subset=["da_price"])
+
+    # Create a clean Series indexed by time
+    prices = df.set_index("delivery_start")["da_price"].astype(float)
+
+    # Remove duplicate timestamps if any exist
+    prices = prices[~prices.index.duplicated(keep="last")]
+
+
+    # Current observed price
+    s0 = float(prices.iloc[-1])
+
+    # Timestamps
+    last_time_utc = prices.index[-1]
+    next_time_utc = last_time_utc + pd.Timedelta(hours=HORIZON_HOURS)
+
+    # Basic info
+    print(f"Loaded {len(prices):,}")
+    print(f"Last observed price S0 = {s0:.4f} EUR/MWh")
+    print(f"Last observed time (UTC): {last_time_utc}")
+    print(f"Forecast time      (UTC): {next_time_utc}")
+
+    # --------------------------------------------------------
+    # Step 1: calibrate base OU model
+    # --------------------------------------------------------
+    ou = calibrate_ou_exact(prices, DT_HOURS)
+
+    # --------------------------------------------------------
+    # Step 2: calibrate jump extension on top of OU
+    # --------------------------------------------------------
+    jdou = calibrate_jdou(prices, ou, DT_HOURS)
+
+    print(
+        f"\nOU     kappa={ou.kappa:.4f}/hour  "
+        f"theta={ou.theta:.2f} EUR/MWh  "
+        f"sigma={ou.sigma:.4f}"
+    )
+
+    print(
+        f"JD-OU  lambda={jdou.lam:.4f}/hour  "
+        f"mu_j={jdou.mu_j:.2f} EUR/MWh  "
+        f"sigma_j={jdou.sig_j:.2f}"
+    )
+
+
+    # --------------------------------------------------------
+    # Step 3: simulate next-hour prices
+    # --------------------------------------------------------
+    ou_next = simulate_ou_next_hour(ou, s0, N_PATHS, DT_HOURS)
+    jdou_next = simulate_jdou_next_hour(jdou, s0, N_PATHS, DT_HOURS)
+
+    # --------------------------------------------------------
+    # Step 4: plot diagnostics and distributions
+    # --------------------------------------------------------
+    # Pass s0 explicitly so Figure 2 can draw the reference line
+    plot_hourly_diagnostics(prices, ou, DT_HOURS, ou_next, jdou_next, s0)
+
+    # --------------------------------------------------------
+    # Step 5: summarize output distributions
+    # --------------------------------------------------------
+    #
+    # "Naive" benchmark = persistence model:
+    # assume next-hour price equals current price
+    # for every path.
+    summary_df = pd.DataFrame(
+        [
+            compute_next_hour_summary(np.repeat(s0, N_PATHS), "Naive"),
+            compute_next_hour_summary(ou_next, "OU"),
+            compute_next_hour_summary(jdou_next, "JD-OU"),
+        ]
+    ).set_index("Model")
+
+    print("\nNext-hour distribution summary")
+    print(summary_df.round(4).to_string())
+
+    # --------------------------------------------------------
+    # Deterministic proxy forecasts:
+    # compare simple point forecasts from each approach
+    # --------------------------------------------------------
+    ou_mean = float(np.mean(ou_next))
+    jdou_mean = float(np.mean(jdou_next))
+
+    print(f"\nDeterministic-style next-hour price proxies")
+    print(f"  Naive persistence: {s0:.4f} EUR/MWh")
+    print(f"  OU expected price: {ou_mean:.4f} EUR/MWh")
+    print(f"  JD-OU expected price: {jdou_mean:.4f} EUR/MWh")
+
+
+
+main()
